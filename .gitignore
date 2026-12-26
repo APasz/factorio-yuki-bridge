@@ -1,1 +1,3 @@
 /yuki-bridge_1.0.0.zip
+/dist/*.zip
+__pycache__/

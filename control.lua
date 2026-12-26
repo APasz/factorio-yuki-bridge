@@ -2,18 +2,12 @@ local MOD = "yuki-bridge"
 local OUT_FILE = "yuki/events.ndjson"
 local PROTOCOL_VERSION = 3
 local REQUEST_ID_MAX_LEN = 64
-local MAPGEN_SNAPSHOT_TRIGGERS = {
-    initialized = "initialized",
-    configuration_changed = "configuration_changed",
-    surface_created = "surface_created",
-    surface_deleted = "surface_deleted",
-    surface_imported = "surface_imported",
-    surface_renamed = "surface_renamed",
-}
-
-local function mod_version()
-    return script.active_mods[MOD] or "unknown"
-end
+local REQUEST_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+local COMMAND_MAX_BYTES = 1500
+local EXCHANGE_MAX_BYTES = 262144
+local NAME_MAX_BYTES = 64
+local MESSAGE_MAX_BYTES = 500
+local INVALID_EXCHANGE = "Invalid map exchange string."
 
 local function ensure_stream_state()
     if type(storage.yuki_bridge_sequence) ~= "number" then
@@ -25,55 +19,47 @@ local function ensure_stream_state()
     end
 end
 
-local function protocol_metadata()
-    return {
-        schema_version = PROTOCOL_VERSION,
-        mod = MOD,
-        mod_version = mod_version(),
-        tick = game.tick,
-    }
+local function add_protocol_metadata(data)
+    data.schema_version = PROTOCOL_VERSION
+    data.mod = MOD
+    data.mod_version = script.active_mods[MOD] or "unknown"
+    data.tick = game.tick
 end
 
-local function reply_player(command, message)
+local function command_response(command, action, request_id, result, error_message)
     if command.player_index then
         local player = game.get_player(command.player_index)
         if player then
-            player.print("[Yuki] " .. message)
+            player.print("[Yuki] " .. (error_message or "Done!"))
         end
-    end
-end
-
-local function command_response(command, action, request_id, ok, result, error_message)
-    local response = protocol_metadata()
-    response.kind = "command_result"
-    response.command = action
-    response.request_id = request_id
-    response.ok = ok
-
-    if result ~= nil then
-        response.result = result
+        return
     end
 
-    if error_message ~= nil then
-        response.error = error_message
-    end
-
+    local response = {
+        kind = "command_result",
+        command = action,
+        request_id = request_id,
+        ok = result ~= nil,
+        result = result,
+        error = error_message,
+    }
+    add_protocol_metadata(response)
     rcon.print(helpers.table_to_json(response))
-
-    if command.player_index then
-        reply_player(command, ok and "Done!" or error_message)
-    end
 end
 
-local function clean(value, max_len)
-    value = tostring(value or "")
-    value = value:gsub("[\r\n]", " ")
-
-    if max_len and #value > max_len then
-        value = value:sub(1, max_len)
+local function clean(value, max_bytes)
+    if #value > max_bytes then
+        -- The first excluded byte must start a character, never a UTF-8 continuation.
+        while max_bytes > 0 do
+            local byte = value:byte(max_bytes + 1)
+            if byte < 0x80 or byte >= 0xC0 then
+                break
+            end
+            max_bytes = max_bytes - 1
+        end
+        value = value:sub(1, max_bytes)
     end
-
-    return value
+    return (value:gsub("[\r\n]", " "))
 end
 
 local function player_name(player_index)
@@ -123,74 +109,67 @@ end
 local function emit(kind, data)
     ensure_stream_state()
 
-    data = data or {}
     storage.yuki_bridge_sequence = storage.yuki_bridge_sequence + 1
-
-    data.schema_version = PROTOCOL_VERSION
+    add_protocol_metadata(data)
     data.kind = kind
-    data.tick = game.tick
-    data.mod = MOD
-    data.mod_version = mod_version()
     data.stream_id = storage.yuki_bridge_stream_id
     data.sequence = storage.yuki_bridge_sequence
     data.event_id = string.format("%s:%d", data.stream_id, data.sequence)
 
     local line = helpers.table_to_json(data)
 
-    log("[Yuki] " .. line)
+    if kind == "mapgen_snapshot" or kind == "evolution" then
+        -- Per-surface payloads can be large and the log is replicated on every peer.
+        local trigger = data.trigger and " " .. data.trigger or ""
+        log("[Yuki] " .. kind .. " " .. data.event_id .. trigger)
+    else
+        log("[Yuki] " .. line)
+    end
 
     helpers.write_file(OUT_FILE, line .. "\n", true, 0)
 
     return data
 end
 
-local function valid_request_id(value)
-    return value:match("^[%w][%w._:-]*$") ~= nil
-end
-
-local function parse_command(raw)
-    local request_id, command_text = raw:match("^%-%-request%-id%s+(%S+)%s+(.+)$")
-
-    if request_id then
+local function parse_command_header(raw)
+    -- Bound token matching and avoid copying a large exchange just to inspect its command.
+    local header = #raw > COMMAND_MAX_BYTES and raw:sub(1, COMMAND_MAX_BYTES) or raw
+    local request_id, start
+    if header:match("^%-%-request%-id") then
+        request_id, start = header:match("^%-%-request%-id%s+(%S+)%s+()")
+        if not request_id or start > #header then
+            return nil, nil, nil, "Usage: --request-id <id> must be followed by a Yuki command."
+        end
         if #request_id > REQUEST_ID_MAX_LEN then
-            return nil, nil, nil, "Request ID must be 64 characters or fewer."
+            return nil, nil, nil, "Request ID must be " .. REQUEST_ID_MAX_LEN .. " characters or fewer."
         end
 
-        if not valid_request_id(request_id) then
+        if not request_id:match(REQUEST_ID_PATTERN) then
             return nil, nil, nil, "Request ID must use only letters, digits, '.', '_', ':', or '-'."
         end
-    elseif raw:match("^%-%-request%-id") then
-        return nil, nil, nil, "Usage: --request-id <id> must be followed by a Yuki command."
-    else
-        command_text = raw
     end
 
-    local action, rest = command_text:match("^(%S+)%s*(.*)$")
-    return action, rest, request_id, nil
+    local action, parameter_start = header:match("^(%S+)%s*()", start or 1)
+    if #raw > #header and parameter_start and parameter_start > #header then
+        return nil, nil, request_id, "Command too long."
+    end
+    return action, parameter_start, request_id
 end
 
-local function bridge_say(raw, request_id)
-    raw = clean(raw, 1200)
+local SAY_ARGUMENTS = "Speaker|message"
 
+local function bridge_say(raw, request_id)
     local speaker, message = raw:match("^([^|]+)|(.+)$")
     if not speaker or not message then
-        return false, "Usage: /yuki say Speaker|message"
+        return nil, "Usage: /yuki say " .. SAY_ARGUMENTS
     end
 
-    speaker = clean(speaker, 64)
-    message = clean(message, 500)
-
-    if message == "" then
-        return false, "Message is empty"
-    end
+    speaker = clean(speaker, NAME_MAX_BYTES)
+    message = clean(message, MESSAGE_MAX_BYTES)
 
     local color = get_player_chat_color(speaker)
-
-    if color then
-        game.print(speaker .. ": " .. message, { color = color })
-    else
-        game.print(speaker .. ": " .. message)
-    end
+    -- Adjacent chunks of a single Discord message can be identical.
+    game.print(speaker .. ": " .. message, { color = color, skip = defines.print_skip.never })
 
     local emitted = emit("bridge_message", {
         source = "rcon",
@@ -200,7 +179,7 @@ local function bridge_say(raw, request_id)
         request_id = request_id,
     })
 
-    return true, {
+    return {
         event_id = emitted.event_id,
         speaker = speaker,
         matched_player = color ~= nil,
@@ -208,17 +187,12 @@ local function bridge_say(raw, request_id)
 end
 
 local function surface_summary(surface)
-    local planet = nil
-
-    if surface.planet and surface.planet.valid then
-        planet = surface.planet.name
-    end
-
+    local planet, platform = surface.planet, surface.platform
     return {
         name = surface.name,
         index = surface.index,
-        planet = planet,
-        platform = surface.platform and surface.platform.valid and surface.platform.name or nil,
+        planet = planet and planet.valid and planet.name or nil,
+        platform = platform and platform.valid and platform.name or nil,
     }
 end
 
@@ -238,9 +212,7 @@ local function autoplace_controls_summary(controls)
         })
     end
 
-    table.sort(summaries, function(left, right)
-        return left.name < right.name
-    end)
+    table.sort(summaries, function(left, right) return left.name < right.name end)
 
     return summaries
 end
@@ -259,12 +231,47 @@ local function starting_points_summary(points)
     return summaries
 end
 
+local function parse_exchange(value)
+    local ok, settings = pcall(helpers.parse_map_exchange_string, value)
+    if
+        ok
+        and type(settings) == "table"
+        and type(settings.map_gen_settings) == "table"
+        and type(settings.map_settings) == "table"
+    then
+        return settings
+    end
+    return nil, INVALID_EXCHANGE
+end
+
+local function game_exchange()
+    -- Surface strings include resolved autoplace and cliff overrides specific to that surface.
+    local ok, exchange = pcall(game.get_map_exchange_string)
+    if not ok or type(exchange) ~= "string" or #exchange > EXCHANGE_MAX_BYTES then
+        return nil, "Unable to export the current map exchange string."
+    end
+    local settings = parse_exchange(exchange)
+    if not settings then
+        return nil, "Unable to decode the current map exchange string."
+    end
+    return {
+        map_exchange_string = exchange,
+        exchange_settings = settings,
+    }
+end
+
 local function mapgen_surface_summary(surface)
     local settings = surface.map_gen_settings
+    local ok, exchange = pcall(surface.get_map_exchange_string)
+    if not ok or type(exchange) ~= "string" or exchange == "" then
+        -- An optional surface export must not discard the game-wide snapshot.
+        log("[Yuki] Unable to export the map exchange string for surface " .. surface.index)
+        exchange = nil
+    end
 
     return {
         surface = surface_summary(surface),
-        map_exchange_string = surface.get_map_exchange_string(),
+        map_exchange_string = exchange,
         settings = {
             seed = settings.seed,
             width = settings.width,
@@ -279,38 +286,55 @@ local function mapgen_surface_summary(surface)
     }
 end
 
-local function all_mapgen()
+local function emit_mapgen_snapshot(trigger)
+    local snapshot, err = game_exchange()
+    if not snapshot then
+        emit("error", { command = "map-exchange", error = err, by = MOD, trigger = trigger })
+        return
+    end
+
     local surfaces = {}
 
     for _, surface in pairs(game.surfaces) do
         table.insert(surfaces, mapgen_surface_summary(surface))
     end
 
-    table.sort(surfaces, function(left, right)
-        return left.surface.index < right.surface.index
-    end)
+    table.sort(surfaces, function(left, right) return left.surface.index < right.surface.index end)
 
-    return { surfaces = surfaces }
-end
-
-local function emit_mapgen_snapshot(trigger)
-    local snapshot = all_mapgen()
+    snapshot.surfaces = surfaces
     snapshot.trigger = trigger
     emit("mapgen_snapshot", snapshot)
 end
 
-local function evolution_for_force(force_name)
-    local force = game.forces[force_name]
+local snapshot_triggers = {}
 
-    if not force then
-        return nil, "Unknown force: " .. force_name
+local function snapshot_handler(trigger, condition)
+    table.insert(snapshot_triggers, trigger)
+    return function()
+        if not condition or condition() then
+            emit_mapgen_snapshot(trigger)
+        end
     end
+end
 
+script.on_init(snapshot_handler("initialized"))
+script.on_configuration_changed(snapshot_handler("configuration_changed"))
+script.on_event(defines.events.on_surface_created, snapshot_handler("surface_created"))
+script.on_event(defines.events.on_surface_deleted, snapshot_handler("surface_deleted"))
+script.on_event(defines.events.on_surface_imported, snapshot_handler("surface_imported"))
+script.on_event(defines.events.on_surface_renamed, snapshot_handler("surface_renamed"))
+-- Refresh after an empty period even if the startup RCON request was unavailable.
+script.on_event(
+    defines.events.on_player_joined_game,
+    snapshot_handler("first_player_joined", function() return #game.connected_players == 1 end)
+)
+
+local function evolution_for_force(force, summaries)
     local surfaces = {}
 
     for _, surface in pairs(game.surfaces) do
         table.insert(surfaces, {
-            surface = surface_summary(surface),
+            surface = summaries and summaries[surface.index] or surface_summary(surface),
             evolution = {
                 total = force.get_evolution_factor(surface),
                 pollution = force.get_evolution_factor_by_pollution(surface),
@@ -320,37 +344,39 @@ local function evolution_for_force(force_name)
         })
     end
 
-    return { force = force.name, surfaces = surfaces }, nil
+    return { force = force.name, surfaces = surfaces }
 end
 
-local function all_evolution()
-    local forces = {}
-
-    for _, force in pairs(game.forces) do
-        local result = evolution_for_force(force.name)
-        table.insert(forces, result)
+local function evolution(parameter, request_id, player_index)
+    local force_name = parameter == "" and "enemy" or clean(parameter, NAME_MAX_BYTES)
+    local by = player_name(player_index) or "rcon"
+    local payload
+    if force_name == "all" then
+        local forces, summaries = {}, {}
+        for _, surface in pairs(game.surfaces) do
+            summaries[surface.index] = surface_summary(surface)
+        end
+        for _, force in pairs(game.forces) do
+            table.insert(forces, evolution_for_force(force, summaries))
+        end
+        payload = { forces = forces }
+    else
+        local force = game.forces[force_name]
+        if not force then
+            local err = "Unknown force: " .. force_name
+            emit("error", { command = "evolution", error = err, by = by, request_id = request_id })
+            return nil, err
+        end
+        payload = evolution_for_force(force)
     end
 
-    return { kind = "evolution", tick = game.tick, forces = forces }
-end
-
-local function respond_with_event(command, action, request_id, kind, payload)
-    payload.by = player_name(command.player_index) or "rcon"
+    payload.by = by
+    payload.player_index = player_index
     payload.request_id = request_id
-
-    local emitted = emit(kind, payload)
-    command_response(command, action, request_id, true, emitted, nil)
+    return emit("evolution", payload)
 end
 
-local function respond_with_error(command, action, request_id, error_message)
-    emit("error", {
-        command = action,
-        error = error_message,
-        by = player_name(command.player_index) or "rcon",
-        request_id = request_id,
-    })
-    command_response(command, action, request_id, false, nil, error_message)
-end
+local command_names = {}
 
 local function capabilities()
     return {
@@ -365,10 +391,12 @@ local function capabilities()
             "mod_version",
             "kind",
         },
-        commands = {
-            "capabilities",
-            "say",
-            "evolution",
+        commands = command_names,
+        limits = {
+            command_bytes = COMMAND_MAX_BYTES,
+            map_exchange_bytes = EXCHANGE_MAX_BYTES,
+            speaker_bytes = NAME_MAX_BYTES,
+            message_bytes = MESSAGE_MAX_BYTES,
         },
         events = {
             "bridge_message",
@@ -382,19 +410,12 @@ local function capabilities()
         automatic_events = {
             mapgen_snapshot = {
                 delivery = "event_stream",
-                triggers = {
-                    MAPGEN_SNAPSHOT_TRIGGERS.initialized,
-                    MAPGEN_SNAPSHOT_TRIGGERS.configuration_changed,
-                    MAPGEN_SNAPSHOT_TRIGGERS.surface_created,
-                    MAPGEN_SNAPSHOT_TRIGGERS.surface_deleted,
-                    MAPGEN_SNAPSHOT_TRIGGERS.surface_imported,
-                    MAPGEN_SNAPSHOT_TRIGGERS.surface_renamed,
-                },
+                triggers = snapshot_triggers,
             },
         },
         request_correlation = {
             argument = "--request-id <id>",
-            id_pattern = "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            id_pattern = REQUEST_ID_PATTERN,
             max_id_length = REQUEST_ID_MAX_LEN,
             response_field = "request_id",
             event_field = "request_id",
@@ -403,100 +424,92 @@ local function capabilities()
     }
 end
 
-local function initialize_bridge()
-    ensure_stream_state()
-    emit_mapgen_snapshot(MAPGEN_SNAPSHOT_TRIGGERS.initialized)
+local function export_exchange(parameter)
+    if parameter ~= "" then
+        return nil, "Usage: /yuki map-exchange"
+    end
+    return game_exchange()
 end
 
-local function register_mapgen_snapshot_event(event_id, trigger)
-    script.on_event(event_id, function()
-        emit_mapgen_snapshot(trigger)
-    end)
+local function parse_exchange_command(parameter)
+    -- Clipboard exports can wrap lines. Leave decoding to Factorio.
+    if parameter:find("%s") then
+        parameter = parameter:gsub("%s", "")
+    end
+    local first, after = parameter:match("^>>>()[%w+/]+=?=?()<<<$")
+    if not first or (after - first) % 4 ~= 0 then
+        return nil, INVALID_EXCHANGE
+    end
+    return parse_exchange(parameter)
 end
 
-script.on_init(initialize_bridge)
-script.on_configuration_changed(function()
-    emit_mapgen_snapshot(MAPGEN_SNAPSHOT_TRIGGERS.configuration_changed)
-end)
-register_mapgen_snapshot_event(defines.events.on_surface_created, MAPGEN_SNAPSHOT_TRIGGERS.surface_created)
-register_mapgen_snapshot_event(defines.events.on_surface_deleted, MAPGEN_SNAPSHOT_TRIGGERS.surface_deleted)
-register_mapgen_snapshot_event(defines.events.on_surface_imported, MAPGEN_SNAPSHOT_TRIGGERS.surface_imported)
-register_mapgen_snapshot_event(defines.events.on_surface_renamed, MAPGEN_SNAPSHOT_TRIGGERS.surface_renamed)
+---@class BridgeCommand
+---@field run fun(parameter: string, request_id: string?, player_index: number?): table?, string?
+---@field arguments? string
+---@field server_only? boolean
+---@field max_parameter_bytes? integer
 
-commands.add_command("yuki", "Yuki bridge command: capabilities/say/evolution", function(command)
-    local param = clean(command.parameter or "", 1500)
-    local action, rest, request_id, parse_error = parse_command(param)
+---@type table<string, BridgeCommand>
+local command_specs = {}
+local usage_parts = {}
 
-    if parse_error then
-        command_response(command, "unknown", nil, false, nil, parse_error)
-        return
+---@param name string
+---@param spec BridgeCommand
+local function register_command(name, spec)
+    command_specs[name] = spec
+    table.insert(command_names, name)
+    local usage = name .. (spec.arguments and " " .. spec.arguments or "")
+    table.insert(usage_parts, usage .. (spec.server_only and " (server only)" or ""))
+end
+
+register_command("capabilities", { run = capabilities })
+register_command("say", { run = bridge_say, arguments = SAY_ARGUMENTS, server_only = true })
+register_command("evolution", { run = evolution, arguments = "[enemy|all|force]" })
+register_command("map-exchange", { run = export_exchange, server_only = true })
+register_command("parse-map-exchange", {
+    run = parse_exchange_command,
+    arguments = "<string>",
+    server_only = true,
+    max_parameter_bytes = EXCHANGE_MAX_BYTES,
+})
+
+local usage = "Usage: /yuki [--request-id <id>] " .. table.concat(usage_parts, " | ")
+
+commands.add_command("yuki", usage, function(command)
+    local raw = command.parameter or ""
+    local action, start, request_id, err = parse_command_header(raw)
+    if err then
+        return command_response(command, "unknown", request_id, nil, err)
     end
 
-    if action == "capabilities" then
-        command_response(command, action, request_id, true, capabilities(), nil)
-        return
+    local spec = command_specs[action]
+    if spec and spec.server_only and command.player_index then
+        return command_response(command, action, request_id, nil, "This command requires the server console.")
+    end
+
+    if spec and spec.max_parameter_bytes then
+        if #raw - start + 1 > spec.max_parameter_bytes then
+            return command_response(command, action, request_id, nil, "Command too long.")
+        end
+    elseif #raw > COMMAND_MAX_BYTES then
+        return command_response(command, spec and action or "unknown", request_id, nil, "Command too long.")
     end
 
     if action == "mapgen" then
-        command_response(
+        return command_response(
             command,
             action,
             request_id,
-            false,
             nil,
             "Map generation settings are published automatically as mapgen_snapshot events. Do not use /c or /silent-command."
         )
-        return
+    end
+    if not spec then
+        return command_response(command, action or "unknown", request_id, nil, usage)
     end
 
-    if action == "say" then
-        local ok, result = bridge_say(rest, request_id)
-        if ok then
-            command_response(command, action, request_id, true, result, nil)
-        else
-            command_response(command, action, request_id, false, nil, result)
-        end
-        return
-    end
-
-    if action == "evolution" then
-        local force_name = clean(rest, 64)
-        local payload
-
-        if force_name == "" then
-            force_name = "enemy"
-        end
-
-        if force_name == "all" then
-            payload = all_evolution()
-        else
-            local result, err = evolution_for_force(force_name)
-            if not result then
-                respond_with_error(command, action, request_id, err)
-                return
-            end
-
-            payload = {
-                kind = "evolution",
-                tick = game.tick,
-                force = result.force,
-                surfaces = result.surfaces,
-            }
-        end
-
-        respond_with_event(command, action, request_id, "evolution", payload)
-
-        return
-    end
-
-    command_response(
-        command,
-        action or "unknown",
-        request_id,
-        false,
-        nil,
-        "Usage: /yuki [--request-id <id>] capabilities | say Speaker|message | evolution [enemy|all|force]"
-    )
+    local result, error_message = spec.run(raw:sub(start), request_id, command.player_index)
+    command_response(command, action, request_id, result, error_message)
 end)
 
 script.on_event(defines.events.on_player_died, function(event)
@@ -523,11 +536,14 @@ script.on_event(defines.events.on_research_finished, function(event)
     })
 end)
 
-script.on_event(defines.events.on_console_chat, function(event)
-    emit("chat", {
-        source = "factorio",
-        player = player_name(event.player_index) or "server",
-        player_index = event.player_index,
-        message = clean(event.message, 500),
-    })
-end)
+script.on_event(
+    defines.events.on_console_chat,
+    function(event)
+        emit("chat", {
+            source = "factorio",
+            player = player_name(event.player_index) or "server",
+            player_index = event.player_index,
+            message = clean(event.message, MESSAGE_MAX_BYTES),
+        })
+    end
+)
